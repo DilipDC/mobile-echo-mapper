@@ -51,7 +51,6 @@ class MainActivity : Activity(), SensorEventListener {
     @Volatile private var relativeHeading = 0f
     @Volatile private var scanRunning = false
 
-    private var scanStartHeading = 0f
     private var lastHeading = Float.NaN
     private var lastSensorUiUpdate = 0L
     private var turnDirection = "TURN CLOCKWISE  →"
@@ -168,6 +167,7 @@ class MainActivity : Activity(), SensorEventListener {
         }
         startButton = makeButton("START SCAN", Color.rgb(255, 139, 62)) { requestAndStart() }
         stopButton = makeButton("STOP", Color.rgb(54, 75, 89)) { stopScanning("SCAN STOPPED") }
+        stopButton.isEnabled = false
         controls.addView(startButton, LinearLayout.LayoutParams(0, dp(54), 1f).apply { rightMargin = dp(5) })
         controls.addView(stopButton, LinearLayout.LayoutParams(0, dp(54), 1f).apply { leftMargin = dp(5) })
         root.addView(controls, wrapParams().apply { topMargin = dp(12) })
@@ -224,8 +224,7 @@ class MainActivity : Activity(), SensorEventListener {
         }
 
         clearScanData()
-        scanStartHeading = currentHeading
-        relativeHeading = 0f
+        relativeHeading = currentHeading
         scanRunning = true
         startButton.isEnabled = false
         stopButton.isEnabled = true
@@ -241,7 +240,7 @@ class MainActivity : Activity(), SensorEventListener {
             try {
                 while (scanRunning && !Thread.currentThread().isInterrupted) {
                     val measurement = audioEngine.measure()
-                    val angle = if (hasOrientation) wrap360(currentHeading - scanStartHeading) else 0f
+                    val angle = if (hasOrientation) wrap360(currentHeading) else 0f
                     relativeHeading = angle
                     val sector = (floor(angle / (360f / SECTOR_COUNT)).toInt()).coerceIn(0, SECTOR_COUNT - 1)
                     val point = measurement.distanceMeters?.let {
@@ -344,19 +343,14 @@ class MainActivity : Activity(), SensorEventListener {
 
     private fun updateRadar() {
         if (!::radarView.isInitialized) return
-        val points: List<ScanPoint>
-        val attemptCopy: IntArray
-        val hitCopy: IntArray
-        synchronized(scanLock) {
-            points = scanPoints.toList()
-            attemptCopy = attempts.copyOf()
-            hitCopy = hits.copyOf()
+        val snapshot = synchronized(scanLock) {
+            Triple(scanPoints.toList(), attempts.copyOf(), hits.copyOf())
         }
-        radarView.setScanData(points, attemptCopy, hitCopy, relativeHeading)
-        val covered = attemptCopy.count { it > 0 }
+        radarView.setScanData(snapshot.first, snapshot.second, snapshot.third, relativeHeading)
+        val covered = snapshot.second.count { it > 0 }
         gridText.text = "GRID COVERAGE  " + covered + " / " + SECTOR_COUNT +
-            " sectors   •   " + points.size + " echo points"
-        exportButton.isEnabled = points.isNotEmpty()
+            " sectors   •   " + snapshot.first.size + " echo points"
+        exportButton.isEnabled = snapshot.first.isNotEmpty()
     }
 
     private fun beginCsvExport() {
@@ -506,10 +500,8 @@ class MainActivity : Activity(), SensorEventListener {
         )
         holdText.text = if (phoneHeldCorrectly) {
             "HOLD OK  •  Screen outward, top edge up"
-        } else if (abs(lastHeading - currentHeading) < 0.1f) {
-            "ADJUST  •  Keep phone upright and top edge pointing up"
         } else {
-            "ADJUST  •  Face the screen outward; keep it vertical"
+            "ADJUST  •  Face the screen outward; keep it vertical and top edge up"
         }
         holdText.setTextColor(
             if (phoneHeldCorrectly) Color.rgb(80, 220, 174) else Color.rgb(255, 180, 104)
