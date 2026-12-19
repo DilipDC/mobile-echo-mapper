@@ -8,74 +8,172 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 object EchoProcessor {
-    private const val SPEED_OF_SOUND_METERS_PER_SECOND = 343.0f
+    private const val SPEED_OF_SOUND = 343.0f
     const val MAX_RANGE_METERS = 5.0f
     private const val MIN_RANGE_METERS = 0.25f
+    private const val DIRECT_SEARCH_MILLIS = 180
 
-    fun createChirp(sampleRate: Int, durationMillis: Int = 90): ShortArray {
+    private data class Peak(val lag: Int, val score: Float)
+
+    fun createChirp(sampleRate: Int, durationMillis: Int = 65): ShortArray {
         val count = sampleRate * durationMillis / 1000
-        val startFrequency = 5_000.0
-        val endFrequency = 15_000.0
+        val startFrequency = 3_200.0
+        val endFrequency = 9_200.0
         val durationSeconds = count.toDouble() / sampleRate.toDouble()
         val slope = (endFrequency - startFrequency) / durationSeconds
-        val fadeSamples = max(1, sampleRate / 400)
+        val denominator = max(1, count - 1)
 
         return ShortArray(count) { index ->
             val time = index.toDouble() / sampleRate.toDouble()
             val phase = 2.0 * PI * (startFrequency * time + 0.5 * slope * time * time)
-            val fadeIn = (index.toDouble() / fadeSamples).coerceIn(0.0, 1.0)
-            val fadeOut = ((count - 1 - index).toDouble() / fadeSamples).coerceIn(0.0, 1.0)
-            val envelope = minOf(fadeIn, fadeOut)
-            val sample = sin(phase) * envelope * cos(0.0) * 0.58
-            (sample * Short.MAX_VALUE).toInt().toShort()
+            val window = 0.5 - 0.5 * cos(2.0 * PI * index / denominator)
+            (sin(phase) * window * 0.62 * Short.MAX_VALUE).toInt().toShort()
         }
     }
 
-    fun findEcho(
-        recording: ShortArray,
-        chirp: ShortArray,
-        sampleRate: Int
-    ): Pair<Float, Float>? {
-        if (recording.size <= chirp.size || chirp.isEmpty()) return null
+    fun analyze(recording: ShortArray, chirp: ShortArray, sampleRate: Int): EchoMeasurement {
+        val inputLevel = calculateInputLevelDb(recording)
+        if (recording.size <= chirp.size || chirp.isEmpty()) {
+            return emptyResult(sampleRate, inputLevel, "Recording was too short.")
+        }
 
         val reference = FloatArray(chirp.size) { chirp[it].toFloat() / Short.MAX_VALUE }
-        val referenceEnergy = reference.sumOf { (it * it).toDouble() }.toFloat()
-        if (referenceEnergy <= 0f) return null
+        var referenceMean = 0.0
+        for (value in reference) referenceMean += value
+        referenceMean /= reference.size.toDouble()
 
-        val baselineCount = minOf(recording.size, sampleRate / 40)
-        var baseline = 0.0
-        for (i in 0 until baselineCount) baseline += recording[i].toDouble()
-        baseline /= max(1, baselineCount).toDouble()
+        var referenceEnergy = 0.0
+        for (i in reference.indices) {
+            reference[i] = (reference[i] - referenceMean).toFloat()
+            referenceEnergy += reference[i] * reference[i]
+        }
+        if (referenceEnergy <= 1.0e-8) {
+            return emptyResult(sampleRate, inputLevel, "Chirp reference is invalid.")
+        }
 
-        val minLag = (2.0 * MIN_RANGE_METERS / SPEED_OF_SOUND_METERS_PER_SECOND * sampleRate).toInt()
-        val maxLag = minOf(
-            recording.size - chirp.size,
-            (2.0 * MAX_RANGE_METERS / SPEED_OF_SOUND_METERS_PER_SECOND * sampleRate).toInt()
+        val maxDirectLag = minOf(
+            recording.size - reference.size,
+            sampleRate * DIRECT_SEARCH_MILLIS / 1000
         )
+        val direct = findBestPeak(recording, reference, referenceEnergy.toFloat(), 0, maxDirectLag, sampleRate)
+            ?: return emptyResult(sampleRate, inputLevel, "No clear chirp reached the microphone. Check volume and keep the microphone unobstructed.")
+
+        if (direct.score < 0.045f) {
+            return EchoMeasurement(
+                null, 0f, sampleRate, inputLevel, direct.score, 0f,
+                "Microphone signal is too weak. Raise media volume and check that the speaker and microphone are not covered."
+            )
+        }
+
+        val minDelay = (2.0f * MIN_RANGE_METERS / SPEED_OF_SOUND * sampleRate).toInt()
+        val maxDelay = (2.0f * MAX_RANGE_METERS / SPEED_OF_SOUND * sampleRate).toInt()
+        val echoStart = direct.lag + minDelay
+        val echoEnd = minOf(recording.size - reference.size, direct.lag + maxDelay)
+
+        val echo = if (echoStart <= echoEnd) {
+            findBestPeak(recording, reference, referenceEnergy.toFloat(), echoStart, echoEnd, sampleRate)
+        } else {
+            null
+        }
+
+        val minimumEchoScore = max(0.055f, direct.score * 0.035f)
+        if (echo == null || echo.score < minimumEchoScore) {
+            return EchoMeasurement(
+                null, 0f, sampleRate, inputLevel, direct.score, echo?.score ?: 0f,
+                "Chirp detected, but no clear reflection. Face a large, flat wall about 0.5–2 m away and try again."
+            )
+        }
+
+        val deltaSamples = echo.lag - direct.lag
+        val distance = deltaSamples.toFloat() * SPEED_OF_SOUND / (2f * sampleRate.toFloat())
+        if (distance !in MIN_RANGE_METERS..MAX_RANGE_METERS) {
+            return EchoMeasurement(
+                null, 0f, sampleRate, inputLevel, direct.score, echo.score,
+                "A reflection was found outside the supported range. Try a surface between 0.5 and 5 m away."
+            )
+        }
+
+        return EchoMeasurement(
+            distance,
+            echo.score.coerceIn(0f, 1f),
+            sampleRate,
+            inputLevel,
+            direct.score,
+            echo.score,
+            "Reflection detected. Distance is an experimental estimate."
+        )
+    }
+
+    private fun findBestPeak(
+        recording: ShortArray,
+        reference: FloatArray,
+        referenceEnergy: Float,
+        startLag: Int,
+        endLag: Int,
+        sampleRate: Int
+    ): Peak? {
+        if (startLag > endLag || startLag < 0) return null
 
         var bestLag = -1
-        var bestScore = 0.0f
-
-        for (lag in minLag..maxLag) {
-            var dot = 0.0
-            var frameEnergy = 0.0
-            for (i in reference.indices) {
-                val value = (recording[lag + i].toDouble() - baseline) / Short.MAX_VALUE
-                val refValue = reference[i].toDouble()
-                dot += value * refValue
-                frameEnergy += value * value
-            }
-            if (frameEnergy <= 1.0e-10) continue
-            val score = (abs(dot) / sqrt(referenceEnergy.toDouble() * frameEnergy)).toFloat()
+        var bestScore = 0f
+        val coarseStep = 4
+        var lag = startLag
+        while (lag <= endLag) {
+            val score = normalizedCorrelation(recording, reference, referenceEnergy, lag)
             if (score > bestScore) {
                 bestScore = score
                 bestLag = lag
             }
+            lag += coarseStep
         }
 
-        if (bestLag < 0 || bestScore < 0.10f) return null
-        val distance = bestLag.toFloat() * SPEED_OF_SOUND_METERS_PER_SECOND /
-            (2.0f * sampleRate.toFloat())
-        return distance to bestScore.coerceIn(0f, 1f)
+        if (bestLag < 0) return null
+        val refineStart = max(startLag, bestLag - coarseStep)
+        val refineEnd = minOf(endLag, bestLag + coarseStep)
+        for (candidate in refineStart..refineEnd) {
+            val score = normalizedCorrelation(recording, reference, referenceEnergy, candidate)
+            if (score > bestScore) {
+                bestScore = score
+                bestLag = candidate
+            }
+        }
+        return Peak(bestLag, bestScore)
     }
+
+    private fun normalizedCorrelation(
+        recording: ShortArray,
+        reference: FloatArray,
+        referenceEnergy: Float,
+        lag: Int
+    ): Float {
+        var sum = 0.0
+        var sumSquares = 0.0
+        var dot = 0.0
+        for (i in reference.indices) {
+            val value = recording[lag + i].toDouble() / Short.MAX_VALUE
+            sum += value
+            sumSquares += value * value
+            dot += value * reference[i].toDouble()
+        }
+
+        val mean = sum / reference.size.toDouble()
+        val centeredEnergy = sumSquares - sum * mean
+        if (centeredEnergy <= 1.0e-10) return 0f
+        val centeredDot = dot - mean * reference.sum().toDouble()
+        return (abs(centeredDot) / sqrt(referenceEnergy.toDouble() * centeredEnergy)).toFloat()
+    }
+
+    private fun calculateInputLevelDb(samples: ShortArray): Float {
+        if (samples.isEmpty()) return -90f
+        var energy = 0.0
+        for (sample in samples) {
+            val normalized = sample.toDouble() / Short.MAX_VALUE
+            energy += normalized * normalized
+        }
+        val rms = sqrt(energy / samples.size.toDouble()).coerceAtLeast(1.0e-5)
+        return (20.0 * kotlin.math.log10(rms)).toFloat().coerceIn(-100f, 0f)
+    }
+
+    private fun emptyResult(sampleRate: Int, inputLevel: Float, message: String) =
+        EchoMeasurement(null, 0f, sampleRate, inputLevel, 0f, 0f, message)
 }
