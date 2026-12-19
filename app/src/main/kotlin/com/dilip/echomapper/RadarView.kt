@@ -126,7 +126,7 @@ class RadarView @JvmOverloads constructor(
             val x = cx + cos(radians).toFloat() * radius * fraction
             val y = cy + sin(radians).toFloat() * radius * fraction
             pointPaint.alpha = (125 + 130 * point.confidence).toInt().coerceIn(125, 255)
-            canvas.drawCircle(x, y, dp(4), pointPaint)
+            canvas.drawCircle(x, y, dp(4).toFloat(), pointPaint)
         }
 
         val headingRadians = Math.toRadians(headingDegrees.toDouble() - 90.0)
